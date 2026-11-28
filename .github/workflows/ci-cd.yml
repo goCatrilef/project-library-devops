@@ -311,6 +311,19 @@ jobs:
       - name: Conectar con el clúster EKS
         run: aws eks update-kubeconfig --region "$AWS_REGION" --name "$EKS_CLUSTER"
 
+      - name: Instalar malla y observabilidad (Istio, Prometheus, Kiali)
+        env:
+          ISTIO_VERSION: 1.32.0
+        run: |
+          curl -fsSL "https://github.com/istio/istio/releases/download/$ISTIO_VERSION/istio-$ISTIO_VERSION-linux-amd64.tar.gz" \
+            | tar -xz -C "$RUNNER_TEMP"
+          ISTIO_HOME="$RUNNER_TEMP/istio-$ISTIO_VERSION"
+          "$ISTIO_HOME/bin/istioctl" install --set profile=demo -y
+          kubectl apply -f "$ISTIO_HOME/samples/addons/prometheus.yaml"
+          kubectl apply -f "$ISTIO_HOME/samples/addons/kiali.yaml"
+          kubectl rollout status deployment/prometheus -n istio-system --timeout=180s
+          kubectl rollout status deployment/kiali -n istio-system --timeout=180s
+
       - name: Desplegar manifiestos
         env:
           REGISTRY: ${{ steps.ecr.outputs.registry }}
