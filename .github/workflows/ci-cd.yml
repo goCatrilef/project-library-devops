@@ -253,120 +253,107 @@ jobs:
           if-no-files-found: error
 
   # ==========================================================
-  # CD - DESPLIEGUE LIVIANO EN EC2
-  # La EC2 NO compila Maven ni construye imágenes Docker.
+  # CD - DESPLIEGUE EN AMAZON EKS
+  # Publica en ECR las mismas imágenes probadas en el job 4.
   # ==========================================================
   deploy:
-    name: 5. Deploy AWS EC2
+    name: 5. Deploy AWS EKS
     needs: docker
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
+    env:
+      AWS_REGION: us-east-1
+      EKS_CLUSTER: eks-k8s-ev3-devops
+      ECR_REPOSITORY: minibiblioteca
+      NAMESPACE: minibiblioteca
 
     steps:
-      - name: Descargar paquete construido
+      - name: Registrar inicio del despliegue
+        run: echo "DEPLOY_START=$(date +%s)" >> "$GITHUB_ENV"
+
+      - name: Descargar código (manifiestos)
+        uses: actions/checkout@v4
+
+      - name: Descargar imágenes construidas
         uses: actions/download-artifact@v4
         with:
           name: minibiblioteca-deploy
           path: deploy-package/
 
-      - name: Preparar clave SSH
-        shell: bash
+      - name: Configurar credenciales AWS
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Iniciar sesión en ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Publicar imágenes en ECR con el SHA
         env:
-          AWS_SSH_KEY: ${{ secrets.AWS_SSH_KEY }}
-          AWS_HOST: ${{ secrets.AWS_HOST }}
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
         run: |
-          mkdir -p ~/.ssh
-          printf '%s\n' "$AWS_SSH_KEY" | tr -d '\r' > ~/.ssh/minibiblioteca.pem
-          chmod 600 ~/.ssh/minibiblioteca.pem
-          ssh-keyscan -T 10 -H "$AWS_HOST" >> ~/.ssh/known_hosts
+          aws ecr describe-repositories --repository-names "$ECR_REPOSITORY" >/dev/null 2>&1 \
+            || aws ecr create-repository --repository-name "$ECR_REPOSITORY" >/dev/null
 
-      - name: Verificar EC2 preparada
-        shell: bash
+          gzip -dc deploy-package/minibiblioteca-images.tar.gz | docker load
+
+          for servicio in backend frontend; do
+            destino="$REGISTRY/$ECR_REPOSITORY:$servicio-$GITHUB_SHA"
+            docker tag "minibiblioteca-$servicio:$GITHUB_SHA" "$destino"
+            docker push "$destino"
+          done
+
+      - name: Conectar con el clúster EKS
+        run: aws eks update-kubeconfig --region "$AWS_REGION" --name "$EKS_CLUSTER"
+
+      - name: Desplegar manifiestos
         env:
-          AWS_HOST: ${{ secrets.AWS_HOST }}
-          AWS_USER: ${{ secrets.AWS_USER }}
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
         run: |
-          ssh \
-            -o ServerAliveInterval=30 \
-            -o ServerAliveCountMax=10 \
-            -i ~/.ssh/minibiblioteca.pem \
-            "$AWS_USER@$AWS_HOST" '
-              set -e
-              test -f /opt/minibiblioteca/.bootstrap-ready
-              sudo docker info >/dev/null
-              sudo docker compose version
-              free -h
-              df -h /
-            '
+          IMAGEN="$REGISTRY/$ECR_REPOSITORY"
+          sed -i "s|image: IMAGE_BACKEND|image: $IMAGEN:backend-$GITHUB_SHA|" k8s/01-backend.yaml
+          sed -i "s|image: IMAGE_FRONTEND|image: $IMAGEN:frontend-$GITHUB_SHA|" k8s/02-frontend.yaml
+          kubectl apply -f k8s/
 
-      - name: Copiar imágenes y Compose a EC2
-        shell: bash
-        env:
-          AWS_HOST: ${{ secrets.AWS_HOST }}
-          AWS_USER: ${{ secrets.AWS_USER }}
+      - name: Verificar el despliegue
         run: |
-          scp \
-            -i ~/.ssh/minibiblioteca.pem \
-            deploy-package/minibiblioteca-images.tar.gz \
-            deploy-package/docker-compose.yml \
-            deploy-package/.env \
-            "$AWS_USER@$AWS_HOST:/tmp/"
+          kubectl rollout status deployment/backend -n "$NAMESPACE" --timeout=300s
+          kubectl rollout status deployment/frontend -n "$NAMESPACE" --timeout=180s
+          kubectl get pods,svc -n "$NAMESPACE" -o wide
 
-      - name: Cargar imágenes y levantar stack
-        shell: bash
-        env:
-          AWS_HOST: ${{ secrets.AWS_HOST }}
-          AWS_USER: ${{ secrets.AWS_USER }}
+      - name: Smoke test en la URL pública
         run: |
-          ssh \
-            -o ServerAliveInterval=30 \
-            -o ServerAliveCountMax=20 \
-            -i ~/.ssh/minibiblioteca.pem \
-            "$AWS_USER@$AWS_HOST" '
-              set -e
-              mkdir -p /opt/minibiblioteca/current
+          for i in $(seq 1 30); do
+            HOST=$(kubectl get svc frontend -n "$NAMESPACE" \
+              -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
+            if [ -n "$HOST" ] && curl -fsS "http://$HOST/api/health"; then
+              echo "Aplicación disponible: http://$HOST" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "Esperando balanceador... intento $i/30"
+            sleep 10
+          done
+          echo "La aplicación no respondió."
+          exit 1
 
-              mv /tmp/docker-compose.yml /opt/minibiblioteca/current/docker-compose.yml
-              mv /tmp/.env /opt/minibiblioteca/current/.env
-
-              gzip -dc /tmp/minibiblioteca-images.tar.gz | sudo docker load
-              rm -f /tmp/minibiblioteca-images.tar.gz
-
-              cd /opt/minibiblioteca/current
-              sudo docker compose up -d --no-build --remove-orphans
-
-              echo "Estado del stack:"
-              sudo docker compose ps
-            '
-
-      - name: Verificar aplicación publicada
-        shell: bash
-        env:
-          AWS_HOST: ${{ secrets.AWS_HOST }}
-          AWS_USER: ${{ secrets.AWS_USER }}
+      - name: Publicar tiempo de despliegue en CloudWatch
         run: |
-          ssh \
-            -o ServerAliveInterval=30 \
-            -o ServerAliveCountMax=20 \
-            -i ~/.ssh/minibiblioteca.pem \
-            "$AWS_USER@$AWS_HOST" '
-              set -e
-              cd /opt/minibiblioteca/current
+          DURACION=$(( $(date +%s) - DEPLOY_START ))
+          aws cloudwatch put-metric-data \
+            --namespace MiniBiblioteca \
+            --metric-name TiempoDespliegue \
+            --unit Seconds \
+            --value "$DURACION"
+          echo "Tiempo de despliegue: ${DURACION} s" >> "$GITHUB_STEP_SUMMARY"
 
-              for i in {1..30}; do
-                if curl -fsS http://127.0.0.1/api/health >/dev/null 2>&1; then
-                  echo "MiniBiblioteca disponible."
-                  sudo docker compose ps
-                  sudo docker image prune -af
-                  exit 0
-                fi
-                echo "Esperando aplicación... intento $i/30"
-                sleep 5
-              done
-
-              echo "ERROR: la aplicación no respondió."
-              sudo docker compose ps
-              sudo docker compose logs --tail=120
-              exit 1
-            '
+      - name: Diagnóstico si falla
+        if: failure()
+        run: |
+          kubectl get pods -n "$NAMESPACE" || true
+          kubectl get events -n "$NAMESPACE" --sort-by=.lastTimestamp | tail -30 || true
+          kubectl logs -n "$NAMESPACE" -l app=backend -c backend --tail=80 || true
