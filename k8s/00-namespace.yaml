@@ -1,0 +1,7 @@
+# Aísla la aplicación y activa la inyección del sidecar de Istio
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: minibiblioteca
+  labels:
+    istio-injection: enabled
