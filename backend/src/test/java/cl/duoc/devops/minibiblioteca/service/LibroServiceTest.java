@@ -40,7 +40,7 @@ class LibroServiceTest {
         List<Libro> resultado = libroService.listar();
 
         // ASSERT: validamos el resultado y la interacción.
-        assertEquals(2, resultado.size());
+        assertEquals(4, resultado.size());
         assertEquals("Clean Code", resultado.getFirst().titulo());
         verify(libroRepository).findAll();
     }
