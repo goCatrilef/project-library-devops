@@ -351,6 +351,15 @@ jobs:
             --value "$DURACION"
           echo "Tiempo de despliegue: ${DURACION} s" >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Descargar reporte de cobertura
+        uses: actions/download-artifact@v4
+        with:
+          name: jacoco-backend
+          path: jacoco/
+
+      - name: Publicar métricas, logs y dashboard en CloudWatch
+        run: python3 scripts/observabilidad.py
+
       - name: Diagnóstico si falla
         if: failure()
         run: |
